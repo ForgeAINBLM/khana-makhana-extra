@@ -52,7 +52,7 @@ async function limit(req, env, what, max, ms) {
 }
 
 /* ---------- reading ---------- */
-const PUBLIC = new Set(["products", "settings", "shown"]);
+const PUBLIC = new Set(["products", "settings", "shown", "often"]);
 function split(path) {
   if (typeof path !== "string" || path.length > 300 || !/^[\w.:@+~-]+(\/[\w.:@+~-]+)*$/.test(path)) bad("Bad path");
   if (path === APPS || path.startsWith(APPS + "/")) path = "applications" + path.slice(APPS.length);
@@ -111,17 +111,21 @@ async function saveReview(req, env, me, body) {
 }
 const WHO = "name,biz,phone,wa,email,call,address,city,", IN = WHO + "district,state,pin,gst,fssai,", OUT = WHO + "country,region,post,reg,", BUY = "kind,every,want,notes";
 const FORM = { sourcers: [IN + "kind,grades,rate,cap,notes", OUT + "kind,grades,usd,cap,moq,port,lic,notes"], regulars: [IN + BUY, OUT + BUY] };
+const USUAL = ["7", "14", "m", "1", "3"], isOften = (k) => { const m = /^(?:([1-9]\d{0,2})|m([2-9]|1[0-2])?|d([0-6])|x([2-6])w|x([2-9]|1\d|2\d)m)$/.exec(k); return !!m && !(m[1] > 366); };
 async function saveApplication(req, env, me, body) {
   await limit(req, env, "apply", 12, HOUR);
-  const doc = (await getDoc(env, "applications", me)) || {}; let n = 0;
+  const doc = (await getDoc(env, "applications", me)) || {}, more = []; let n = 0;
   for (const c of Object.keys(FORM)) {
     const a = body[c]; if (!isObj(a) || a.at === doc[c]?.at) continue;
     const out = { at: str(a.at, 40) }, away = a.abroad === true; if (away) out.abroad = true;
     if (Number.isNaN(Date.parse(out.at))) bad("Bad date");
     for (const k of FORM[c][+away].split(",")) { const v = ["rate", "cap", "usd", "moq"].includes(k) ? num(a[k]) : str(a[k], 1000); if (v === "") bad("Every box must be filled in"); out[k] = v; }
+    if (out.every) { // a schedule nobody used before joins the partner site's list; other wording is only seen by the owner
+      out.every = out.every.slice(0, 60); if (isOften(out.every) && !USUAL.includes(out.every)) more.push(putStmt(env, "often", out.every, { k: [out.every] }));
+    }
     doc[c] = out; n++;
   }
-  if (n) await putDoc(env, "applications", me, doc);
+  if (n) await env.DB.batch([putStmt(env, "applications", me, doc), ...more, bump(env)]);
 }
 
 /* ---------- writing ---------- */
@@ -134,6 +138,7 @@ async function write(req, env, me, boss, b) {
     if (coll === "applications") return saveApplication(req, env, me, b.d);
     if (coll === "reviews" && !(boss && b.op === "set")) return saveReview(req, env, me, b.d);
   }
+  if (coll === "often" && id === me) return; // already remembered when the form was saved
   if (!boss) bad("Not allowed", 403, "denied");
   if (b.op === "delete") return env.DB.batch([env.DB.prepare("DELETE FROM docs WHERE coll=? AND id=?").bind(coll, id), bump(env)]);
   let d = b.d;
