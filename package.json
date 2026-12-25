@@ -2,7 +2,7 @@
   "name": "khana-makhana",
   "private": true,
   "scripts": {
-    "build": "python3 tools/build.py",
+    "build": "echo Nothing to build",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev"
   },
