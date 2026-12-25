@@ -1,0 +1,29 @@
+{
+  "name": "khana-makhana-extra",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "preview_urls": true,
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/api/*",
+      "/_blob/*"
+    ]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "khana-makhana",
+      "database_id": "62b893df-6a6f-4926-8a0b-7c1f8f3ba5a6"
+    }
+  ],
+  "observability": {
+    "enabled": true
+  },
+  "vars": {
+    "SITE": "partners",
+    "ADMIN_URL": "https://khana-makhana-admin.vg-strikes.workers.dev"
+  }
+}
