@@ -2,6 +2,8 @@
 // SITE in wrangler.jsonc says which of the three this copy is: shop, admin or partners.
 // Shoppers' names, phones and addresses are never sent here: the shop passes them only in the WhatsApp message the buyer sends.
 
+import { GATEWAYS, gateway } from "./pay.js";
+
 const te = new TextEncoder();
 const HOUR = 3600e3, SESSION = 12 * HOUR;
 const APPS = "office/main/apps"; // the admin panel's list of partner sign-ups is the partner site's own list
@@ -52,23 +54,25 @@ async function limit(req, env, what, max, ms) {
 }
 
 /* ---------- reading ---------- */
-const PUBLIC = new Set(["products", "settings", "shown", "often"]);
+const PUBLIC = new Set(["products", "settings", "shown", "often", "combos"]);
 function split(path) {
   if (typeof path !== "string" || path.length > 300 || !/^[\w.:@+~-]+(\/[\w.:@+~-]+)*$/.test(path)) bad("Bad path");
   if (path === APPS || path.startsWith(APPS + "/")) path = "applications" + path.slice(APPS.length);
   const a = path.split("/");
   return a.length % 2 ? { coll: path } : { coll: a.slice(0, -1).join("/"), id: a.at(-1) };
 }
-async function read(env, me, boss, q) {
+async function read(req, env, me, boss, q) {
   const { coll, id } = split(q.p), open = boss || PUBLIC.has(coll);
+  // A shopper can look up one coupon by its exact code, never the list.
+  if (id && coll === "coupons" && !boss) { await limit(req, env, "coupon", 40, HOUR); return { d: await getDoc(env, coll, id) }; }
   if (id) { if (!open && !(["orders", "reviews", "applications"].includes(coll) && id === me)) return { e: "denied" }; return { d: await getDoc(env, coll, id) }; }
   let rows;
   if (open) rows = (await env.DB.prepare(q.by === "at" ? "SELECT id,data FROM docs WHERE coll=? ORDER BY json_extract(data,'$.at') DESC LIMIT ?" : "SELECT id,data FROM docs WHERE coll=? LIMIT ?").bind(coll, Math.min(num(q.n) || 5000, 5000)).all()).results;
-  else if (coll === "status" || coll === "got") { // visitors see progress only for their own orders and sign-ups
+  else if (coll === "status" || coll === "got" || coll === "payments") { // visitors see progress only for their own orders and sign-ups
     if (!me) return { d: [] };
     const ids = [`app-${me}-sourcers`, `app-${me}-regulars`, ...Object.keys((await getDoc(env, "orders", me))?.orders || {})].slice(-90);
     if (coll === "got") { const a = (await getDoc(env, "applications", me)) || {}; return { d: Object.keys(a).map((c) => ({ id: me + "-" + c, d: { for: a[c].at } })) }; }
-    rows = (await env.DB.prepare(`SELECT id,data FROM docs WHERE coll='status' AND id IN (${ids.map(() => "?").join(",")})`).bind(...ids).all()).results;
+    rows = (await env.DB.prepare(`SELECT id,data FROM docs WHERE coll=? AND id IN (${ids.map(() => "?").join(",")})`).bind(coll, ...ids).all()).results;
   } else return { e: "denied" };
   if (coll === "got") { const l = (await env.DB.prepare("SELECT id,data FROM docs WHERE coll='applications'").all()).results; return { d: l.flatMap((r) => { const a = JSON.parse(r.data); return Object.keys(a).map((c) => ({ id: r.id + "-" + c, d: { for: a[c].at } })); }) }; }
   return { d: rows.map((r) => ({ id: r.id, d: JSON.parse(r.data) })) };
@@ -84,17 +88,37 @@ async function saveOrders(req, env, me, boss, body) {
   if (!/^M[A-Z0-9]{4,9}$/.test(o.id)) bad("Bad order number");
   if ((set.soon !== false && !boss) || set.closed) bad("The shop is not taking orders right now", 409, "changed");
   if (!Array.isArray(o.items) || !o.items.length || o.items.length > 60) bad("No items");
-  const items = [], seen = new Set(); let sum = 0;
+  const items = [], seen = new Set(), want = {}, left = {}; let sum = 0;
   for (const i of o.items) {
+    if (i?.combo) { // a box the buyer filled: every pack must be one the owner allows, and in stock
+      const c = await getDoc(env, "combos", String(i.combo)), n = num(i.qty), P = Array.isArray(i.picks) ? i.picks.map(String) : [];
+      if (!c || c.show === false || !Number.isInteger(n) || n < 1 || n > 50 || P.length !== num(c.n) || P.length > 20) bad("A combo in the cart is no longer available", 409, "changed");
+      const names = {};
+      for (const k of P) {
+        const [a, b] = k.split("~"), p = await getDoc(env, "products", a), s = p?.packs?.find((x) => x.id === b);
+        if (!s || p.show === false || !(c.picks || []).includes(k)) bad("A combo in the cart is no longer available", 409, "changed");
+        want[k] = (want[k] || 0) + n; left[k] = num(s.stock); const nm = `${p.name} ${num(s.g) >= 1000 ? num(s.g) / 1000 + " kg" : num(s.g) + " g"}`; names[nm] = (names[nm] || 0) + 1;
+      }
+      items.push({ combo: String(i.combo), name: c.name, g: 0, price: num(c.price), qty: n, picks: P, has: Object.entries(names).map(([k, v]) => `${v} × ${k}`).join(", ") }); sum += n * num(c.price); continue;
+    }
     const p = await getDoc(env, "products", String(i?.pid)), s = p?.packs?.find((x) => x.id === i.pk), n = num(i.qty), k = i?.pid + "~" + i?.pk;
     if (!s || p.show === false || !Number.isInteger(n) || n < 1 || n > num(s.stock) || seen.has(k)) bad("Something in the cart is no longer available", 409, "changed");
-    seen.add(k); items.push({ pid: String(i.pid), pk: s.id, name: p.name, g: num(s.g), price: num(s.price), qty: n }); sum += n * num(s.price);
+    seen.add(k); want[k] = (want[k] || 0) + n; left[k] = num(s.stock); items.push({ pid: String(i.pid), pk: s.id, name: p.name, g: num(s.g), price: num(s.price), qty: n }); sum += n * num(s.price);
   }
-  const free = num(set.freeAbove), fee = free && sum >= free ? 0 : num(set.fee), total = sum + fee;
+  if (Object.keys(want).some((k) => want[k] > left[k])) bad("Something in the cart is no longer available", 409, "changed");
+  let off = 0, code = "";
+  if (o.code) {
+    code = String(o.code); const c = /^[A-Z0-9]{3,20}$/.test(code) ? await getDoc(env, "coupons", code) : null, today = new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+    if (!c || c.on === false || (c.last && c.last < today) || sum < num(c.min)) bad("That coupon no longer applies", 409, "changed");
+    off = Math.min(sum, c.type === "₹ off" ? num(c.val) : Math.round((sum * Math.min(100, num(c.val))) / 100));
+  }
+  const gfee = o.gift === true ? num(set.giftFee) : 0, free = num(set.freeAbove), fee = free && sum >= free ? 0 : num(set.fee), total = sum - off + fee + gfee;
+  const pay = ["Cash on delivery", "UPI on delivery", ...(gateway(env) ? ["Pay online now"] : set.upi || set.payLink ? ["Pay now by UPI"] : [])].find((x) => x === o.pay);
+  if (!pay) bad("That way of paying is not available now", 409, "changed");
   if (sum < num(set.minOrder) || Math.abs(total - num(o.total)) > 0.005) bad("Prices have changed", 409, "changed");
   try { await env.DB.prepare("INSERT INTO order_ids (id) VALUES (?)").bind(o.id).run(); } catch { bad("Please try again", 409, "changed"); }
   // Only these fields are kept, so a buyer's personal details can't end up here.
-  doc.orders[o.id] = { id: o.id, at: new Date().toISOString(), pay: o.pay === "UPI on delivery" ? o.pay : "Cash on delivery", items, fee, total };
+  doc.orders[o.id] = { id: o.id, at: new Date().toISOString(), pay, items, fee, ...(off && { off, code }), ...(o.gift === true && { gift: true, gfee }), total };
   await putDoc(env, "orders", me, doc);
 }
 const SURVEY = ["taste", "fresh", "pack", "again", "next"];
@@ -105,7 +129,9 @@ async function saveReview(req, env, me, body) {
     if (!Object.hasOwn(orders, id) || (await getDoc(env, "status", id))?.s !== "Delivered") bad("Only delivered orders can be reviewed", 403, "denied");
     const stars = num(x?.stars), text = str(x?.text, 1000), name = str(x?.name, 80);
     if (![1, 2, 3, 4, 5].includes(stars) || !text || !name) bad("Fill in the review");
-    doc.r[id] = { stars, text, name, survey: Object.fromEntries(SURVEY.map((k) => [k, str(x.survey?.[k], 300)])), at: new Date().toISOString() };
+    const mine = new Set(orders[id].items.flatMap((i) => (i.picks ? i.picks.map((k) => k.split("~")[0]) : [i.pid])));
+    const each = Object.fromEntries(Object.entries(isObj(x.each) ? x.each : {}).filter(([k, v]) => mine.has(k) && [1, 2, 3, 4, 5].includes(v)));
+    doc.r[id] = { stars, text, name, each, survey: Object.fromEntries(SURVEY.map((k) => [k, str(x.survey?.[k], 300)])), at: new Date().toISOString() };
   }
   if (L.length) await putDoc(env, "reviews", me, doc);
 }
@@ -150,6 +176,38 @@ async function write(req, env, me, boss, b) {
   await env.DB.batch([...todo, bump(env)]);
 }
 
+/* ---------- payment before delivery ---------- */
+// An order becomes Paid only after this server has asked the gateway itself; the page and the gateway's messages are never taken at their word.
+async function settle(env, oid, body) {
+  const p = await getDoc(env, "payments", oid); if (!p || p.s === "Paid" || !GATEWAYS[p.via]) return p?.s || "Waiting";
+  const s = await GATEWAYS[p.via].status(env, p, body);
+  if (s !== p.s) await putDoc(env, "payments", oid, { ...p, s, at: new Date().toISOString() });
+  return s;
+}
+async function payApi(req, env, url, me, b) {
+  const id = String(b.id || ""), o = me && /^M[A-Z0-9]{4,9}$/.test(id) ? (await getDoc(env, "orders", me))?.orders?.[id] : null;
+  if (!o || o.pay !== "Pay online now") bad("That order can’t be paid online", 404, "not_found");
+  await limit(req, env, "pay", 40, HOUR);
+  try {
+    if (url.pathname === "/api/pay/check") return json({ s: await settle(env, id, b) });
+    if ((await getDoc(env, "status", id))?.s === "Cancelled") bad("That order was cancelled", 409);
+    const old = await getDoc(env, "payments", id); if (old && (await settle(env, id)) === "Paid") return json({ s: "Paid" });
+    const via = gateway(env); if (!via) bad("Online payment is off right now", 409);
+    const paise = Math.round(num(o.total) * 100), n = num(old?.n) + 1, shop = (await getDoc(env, "settings", "shop"))?.name || "Khana Makhana";
+    const g = await GATEWAYS[via].start(env, { id, ref: `${id}-${n}`, paise, shop, back: url.origin + "/" });
+    await env.DB.batch([putStmt(env, "payments", id, { s: "Waiting", via, ref: g.ref, paise, n, at: new Date().toISOString() }), putStmt(env, "payrefs", g.ref, { id }), bump(env)]);
+    return json({ via, ...g.page });
+  } catch (e) { if (e instanceof Bad) throw e; console.error(e); bad("The payment page didn’t open. Try again.", 502, "unavailable"); }
+}
+async function payHook(req, env, via) {
+  const raw = await req.text(), g = GATEWAYS[via]; let h = null;
+  if (g?.ready(env) && raw.length < 200000) try { h = await g.hook(req, env, raw); } catch { h = null; }
+  if (!h) return json({ error: "Not allowed" }, 401);
+  const x = /^[\w-]{1,80}$/.test(h.ref) ? await getDoc(env, "payrefs", h.ref) : null;
+  if (x && (await getDoc(env, "payments", x.id))?.ref === h.ref) await settle(env, x.id);
+  return json({ ok: 1 });
+}
+
 const kindOf = (u) => (u[0] === 0xff && u[1] === 0xd8 ? "image/jpeg" : u[0] === 0x89 && u[1] === 0x50 ? "image/png" : u[0] === 0x52 && u[8] === 0x57 && u[9] === 0x45 ? "image/webp" : null);
 
 async function api(req, env, url) {
@@ -158,11 +216,12 @@ async function api(req, env, url) {
     const r = await env.DB.prepare("SELECT type,data FROM photos WHERE id=?").bind(path.slice(7)).first();
     return r ? new Response(new Uint8Array(r.data), { headers: { "content-type": r.type, "cache-control": "public, max-age=31536000, immutable", "x-content-type-options": "nosniff" } }) : new Response("Not found", { status: 404 });
   }
+  if (post && path.startsWith("/api/pay/hook/")) return payHook(req, env, path.slice(14));
   if (post && req.headers.get("origin") && req.headers.get("origin") !== url.origin) bad("Not allowed", 403, "denied");
   if (path === "/api/me") {
     let me = await whoIs(req); const h = {};
     if (!me) { const c = hex(crypto.getRandomValues(new Uint8Array(32))); h["set-cookie"] = cookie(url, "km_id", c, 34560000); me = "v" + (await sha("km:" + c)).slice(0, 31); }
-    return json({ id: me, boss: await isAdmin(req, env) }, 200, h);
+    return json({ id: me, boss: await isAdmin(req, env), pay: gateway(env) }, 200, h);
   }
   if (!post) return json({ error: "Not found" }, 404);
   if (path === "/api/logout") return json({ ok: 1 }, 200, { "set-cookie": cookie(url, "km_admin", "", 0) });
@@ -191,8 +250,9 @@ async function api(req, env, url) {
   if (path === "/api/sync") {
     const rev = await metaGet(env, "rev"), L = Array.isArray(b.q) ? b.q.slice(0, 40) : [];
     if (b.rev === rev && !!b.boss === boss) return json({ rev, same: 1 });
-    return json({ rev, boss, r: await Promise.all(L.map((q) => read(env, me, boss, q))) });
+    return json({ rev, boss, r: await Promise.all(L.map((q) => read(req, env, me, boss, q))) });
   }
+  if (path === "/api/pay/start" || path === "/api/pay/check") return payApi(req, env, url, me, b);
   if (path === "/api/write") { if (!me) bad("Reload the page and try again", 403, "denied"); await write(req, env, me, boss, b); return json({ ok: 1 }); }
   return json({ error: "Not found" }, 404);
 }

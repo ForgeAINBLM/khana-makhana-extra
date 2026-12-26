@@ -41,6 +41,18 @@
     embed: { input: () => window.top !== window && location.pathname.startsWith('/panel') ? { panel: 'admin' } : null, onInput() {}, emit: m => parent.postMessage({ km: m }, location.origin),
       async render(el) { const f = document.createElement('iframe'); f.src = '/panel'; f.title = 'Khana Makhana admin panel'; f.style.cssText = 'border:0;width:100%;height:100%;display:block'; let h; const on = e => { if (e.source === f.contentWindow && e.origin === location.origin && e.data?.km) h?.(e.data.km) }; addEventListener('message', on); el.replaceChildren(f); return { status: 'live', onStatus() {}, onMessage: x => h = x, remove() { removeEventListener('message', on); f.remove() } } } },
   };
+  me.then(j => { km.pay = j.pay || '' }, () => {});
+  const script = src => new Promise((ok, no) => { const t = document.createElement('script'); t.src = src; t.onload = ok; t.onerror = () => { t.remove(); no(new Error('The payment page didn’t open. Try again.')) }; document.head.append(t) });
+  // Opens the connected gateway's own payment window over the shop, then asks our server whether the money arrived.
+  async function payGo(id) {
+    const j = await call('/api/pay/start', { id }), check = async x => { const s = (await call('/api/pay/check', { id, ...x })).s; sync(true); return s };
+    if (j.s) { sync(true); return j.s }
+    if (j.via === 'razorpay') { if (!window.Razorpay) await script('https://checkout.razorpay.com/v1/checkout.js'); return new Promise((ok, no) => new window.Razorpay({ key: j.key, order_id: j.order_id, amount: j.amount, currency: j.currency, name: j.name, description: j.description, handler: r => check(r).then(ok, no), modal: { ondismiss: () => ok('closed') } }).open()) }
+    if (j.via === 'phonepe') { if (!window.PhonePeCheckout) await script('https://mercury.phonepe.com/web/bundle/checkout.js'); return new Promise((ok, no) => window.PhonePeCheckout.transact({ tokenUrl: j.url, type: 'IFRAME', callback: r => r === 'USER_CANCEL' ? ok('closed') : check().then(ok, no) })) }
+    throw new Error('The payment page didn’t open. Try again.');
+  }
+  addEventListener('beforeinstallprompt', e => { e.preventDefault(); km.prompt = e });
+  if ('serviceWorker' in navigator && window.KM_APP) navigator.serviceWorker.register('/sw.js').catch(() => {});
   window.claude = { use: async n => kit[n] || null };
-  window.km = { login: (email, password) => call('/api/login', { email, password }).then(j => { if (j.go) location.href = j.go; return '' }, e => e.status === 401 ? 'No account matches that email and password.' : e.message), pass: p => call('/api/pass', { pass: p }).then(() => true, () => false), logout: () => call('/api/logout').catch(() => {}) };
+  window.km = { pay: '', payGo, async install() { const p = km.prompt; km.prompt = null; await p.prompt() }, login: (email, password) => call('/api/login', { email, password }).then(j => { if (j.go) location.href = j.go; return '' }, e => e.status === 401 ? 'No account matches that email and password.' : e.message), pass: p => call('/api/pass', { pass: p }).then(() => true, () => false), logout: () => call('/api/logout').catch(() => {}) };
 })();
