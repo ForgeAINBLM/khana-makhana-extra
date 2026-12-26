@@ -145,8 +145,8 @@ async function write(req, env, me, boss, b) {
   if (b.op === "update") { const old = await getDoc(env, coll, id); if (!old) bad("That record is gone", 404, "not_found"); d = merge(old, d); }
   if (JSON.stringify(d).length > 400000) bad("Too large", 413);
   const todo = [putStmt(env, coll, id, d)];
-  // The partner site always wears the shop's background.
-  if (coll === "settings" && (id === "shop" || id === "site") && d.look) { const o = id === "shop" ? "site" : "shop"; todo.push(putStmt(env, "settings", o, { ...((await getDoc(env, "settings", o)) || {}), look: d.look })); }
+  // The partner site always wears the shop's background and festival decorations.
+  if (coll === "settings" && (id === "shop" || id === "site") && (d.look || d.fest)) { const o = id === "shop" ? "site" : "shop"; todo.push(putStmt(env, "settings", o, { ...((await getDoc(env, "settings", o)) || {}), ...(d.look && { look: d.look }), ...(d.fest && { fest: d.fest }) })); }
   await env.DB.batch([...todo, bump(env)]);
 }
 
